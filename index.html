@@ -120,7 +120,7 @@ function cutout(img, lo, keepInner){
    and each point is lifted by a rounded profile (thick in the middle, zero at the outline). Front and back
    surfaces meet at the contour, so the model is a closed, puffy solid that follows the drawing's exact shape. */
 function build3D(c){
-  const N = 80, asp = c.width / c.height;
+  const N = 110, asp = c.width / c.height;
   const gw = asp >= 1 ? N : Math.max(10, Math.round(N * asp)), gh = asp >= 1 ? Math.max(10, Math.round(N / asp)) : N, vw = gw + 1, vh = gh + 1, n = vw * vh;
   const sm = mk(vw, vh), sx = sm.getContext("2d", {willReadFrequently:true}); sx.drawImage(c, 0, 0, vw, vh);
   const a = sx.getImageData(0, 0, vw, vh).data, D = new Float32Array(n);
@@ -128,9 +128,11 @@ function build3D(c){
   const g = (x, y) => (x < 0 || y < 0 || x >= vw || y >= vh) ? 0 : D[y * vw + x];
   for(let y = 0; y < vh; y++) for(let x = 0; x < vw; x++){ const i = y * vw + x; if(D[i]) D[i] = Math.min(D[i], g(x-1,y)+1, g(x,y-1)+1, g(x-1,y-1)+1.4, g(x+1,y-1)+1.4); }
   for(let y = vh - 1; y >= 0; y--) for(let x = vw - 1; x >= 0; x--){ const i = y * vw + x; if(D[i]) D[i] = Math.min(D[i], g(x+1,y)+1, g(x,y+1)+1, g(x+1,y+1)+1.4, g(x-1,y+1)+1.4); }
-  const R = Math.max(vw, vh) * .14, T = .09, pos = new Float32Array(n * 6), uv = new Float32Array(n * 4), idx = [];
+  const sp = A => { const o = new Float32Array(n); for(let y = 0; y < vh; y++) for(let x = 0; x < vw; x++){ const i = y * vw + x; if(A[i]){ let q = 0; for(let dy = -1; dy <= 1; dy++) for(let dx = -1; dx <= 1; dx++){ const X = x + dx, Y = y + dy; q += (X < 0 || Y < 0 || X >= vw || Y >= vh) ? 0 : A[Y * vw + X]; } o[i] = q / 9; } } return o; };
+  const Ds = sp(sp(sp(D)));
+  const R = Math.max(vw, vh) * .15, T = .11, pos = new Float32Array(n * 6), uv = new Float32Array(n * 4), idx = [];
   for(let j = 0; j < vh; j++) for(let i = 0; i < vw; i++){
-    const k = j * vw + i, t = Math.min(1, D[k] / R), z = T * Math.sqrt(1 - (1 - t) * (1 - t)), x = (i / gw - .5) * asp, y = .5 - j / gh;
+    const k = j * vw + i, t = Math.min(1, Ds[k] / R), z = T * Math.sqrt(1 - (1 - t) * (1 - t)), x = (i / gw - .5) * asp, y = .5 - j / gh;
     pos.set([x, y, z], k * 3); pos.set([x, y, -z], (n + k) * 3);
     uv.set([i / gw, 1 - j / gh], k * 2); uv.set([i / gw, 1 - j / gh], (n + k) * 2);
   }
@@ -142,8 +144,12 @@ function build3D(c){
   const geo = new THREE.BufferGeometry();
   geo.setAttribute("position", new THREE.BufferAttribute(pos, 3)); geo.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
   geo.setIndex(idx); geo.computeVertexNormals();
-  const tex = new THREE.CanvasTexture(c); tex.encoding = THREE.sRGBEncoding; tex.anisotropy = 4;
-  const mat = new THREE.MeshStandardMaterial({map:tex, alphaTest:.3, alphaToCoverage:true, roughness:.55, metalness:.05});
+  const tex = new THREE.CanvasTexture(c); tex.encoding = THREE.sRGBEncoding; tex.anisotropy = renderer ? Math.min(8, renderer.capabilities.getMaxAnisotropy()) : 4;
+  const bw = Math.min(512, c.width), bh = Math.max(1, Math.round(bw * c.height / c.width)), bc = mk(bw, bh), bx = bc.getContext("2d", {willReadFrequently:true});
+  bx.drawImage(c, 0, 0, bw, bh); const bd = bx.getImageData(0, 0, bw, bh), q = bd.data;
+  for(let i = 0; i < q.length; i += 4){ const l = .3 * q[i] + .59 * q[i+1] + .11 * q[i+2]; q[i] = q[i+1] = q[i+2] = q[i+3] < 128 ? 128 : 255 - l; q[i+3] = 255; }   // dark strokes -> raised relief
+  bx.putImageData(bd, 0, 0);
+  const mat = new THREE.MeshPhysicalMaterial({map:tex, bumpMap:new THREE.CanvasTexture(bc), bumpScale:.003, alphaTest:.3, alphaToCoverage:true, roughness:.42, metalness:0, clearcoat:.55, clearcoatRoughness:.3, envMapIntensity:.9});
   return new THREE.Mesh(geo, mat);
 }
 
@@ -153,10 +159,19 @@ let renderer, scene, camera;
 try{
   renderer = new THREE.WebGLRenderer({canvas:cv, alpha:true, antialias:true});
   renderer.outputEncoding = THREE.sRGBEncoding; renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.05;
   scene = new THREE.Scene(); camera = new THREE.PerspectiveCamera(40, 1, .1, 50); camera.position.z = 1 / Math.tan(20 * Math.PI / 180);
-  scene.add(new THREE.AmbientLight(0xffffff, .95));
-  const key = new THREE.DirectionalLight(0xffffff, .9); key.position.set(1.5, 2, 3); scene.add(key);
-  const rim = new THREE.DirectionalLight(0x7aa7ff, .6); rim.position.set(-2, -1, -2); scene.add(rim);
+  scene.add(new THREE.HemisphereLight(0xcfe0ff, 0x1a1c30, .6));
+  const key = new THREE.DirectionalLight(0xfff1dc, 1.7); key.position.set(2, 2.5, 3); scene.add(key);
+  const rim = new THREE.DirectionalLight(0x7aa7ff, 1.1); rim.position.set(-2.5, 0, -2); scene.add(rim);
+  const fill = new THREE.DirectionalLight(0xffffff, .35); fill.position.set(-2, -1.5, 2.5); scene.add(fill);
+  try{                                                              // soft studio reflections for the clear-coat
+    const es = new THREE.Scene(), gc = mk(2, 256), gx = gc.getContext("2d"), gr = gx.createLinearGradient(0, 0, 0, 256);
+    gr.addColorStop(0, "#9db8ff"); gr.addColorStop(.5, "#3a3f6b"); gr.addColorStop(1, "#14152b"); gx.fillStyle = gr; gx.fillRect(0, 0, 2, 256);
+    es.add(new THREE.Mesh(new THREE.SphereGeometry(20, 32, 16), new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(gc), side:THREE.BackSide})));
+    [[6, 6, 8], [-8, 3, 4], [0, -8, 6]].forEach(p => { const b = new THREE.Mesh(new THREE.PlaneGeometry(7, 4), new THREE.MeshBasicMaterial({color:0xffffff, side:THREE.DoubleSide})); b.position.set(p[0], p[1], p[2]); b.lookAt(0, 0, 0); es.add(b); });
+    const pm = new THREE.PMREMGenerator(renderer); scene.environment = pm.fromScene(es, .04).texture; pm.dispose();
+  }catch(e){}
 }catch(e){ renderer = null; }
 function resize(){ if(!renderer) return; renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
 addEventListener("resize", resize); resize();
